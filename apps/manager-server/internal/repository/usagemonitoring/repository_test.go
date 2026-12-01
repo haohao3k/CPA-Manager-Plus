@@ -17,6 +17,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
@@ -2449,6 +2450,35 @@ func monitoringRepositoryEvent(
 		event.LatencyMS = nil
 	}
 	return event
+}
+
+func TestCodexMarkerProjectionQueryUsesPartialIndex(t *testing.T) {
+	sqlDB, db := newMonitoringRepositoryStore(t)
+	if err := db.RunDerivedStartupMaintenance(context.Background()); err != nil {
+		t.Fatalf("run post-listen startup maintenance: %v", err)
+	}
+	const indexName = "idx_usage_monitoring_event_projection_codex_marker"
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var count int
+		if err := sqlDB.QueryRow(`select count(*) from sqlite_master where type = 'index' and name = ?`, indexName).Scan(&count); err != nil {
+			t.Fatalf("inspect %s: %v", indexName, err)
+		}
+		if count == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s not created by post-listen maintenance", indexName)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	plan := explainMonitoringPlan(t, sqlDB, `explain query plan select count(*)
+		from usage_monitoring_event_projection_v1 p
+		where p.event_id <= ? and p.timestamp_ms >= ? and p.timestamp_ms < ? and `+usageprojection.CodexAccountMarkerSQL("p"),
+		int64(100), int64(0), int64(1))
+	if !strings.Contains(strings.Join(plan, "\n"), indexName) {
+		t.Fatalf("codex marker projection query plan = %v, want %s", plan, indexName)
+	}
 }
 
 func newMonitoringRepositoryStore(t *testing.T) (*sql.DB, *store.Store) {

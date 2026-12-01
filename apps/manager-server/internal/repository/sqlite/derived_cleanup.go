@@ -10,6 +10,7 @@ import (
 	"time"
 
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
@@ -218,6 +219,7 @@ var derivedIndexStatements = []struct {
 	{"idx_usage_monitoring_event_projection_timestamp", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_timestamp on usage_monitoring_event_projection_v1(timestamp_ms desc, event_id desc)`},
 	{"idx_usage_monitoring_event_projection_account_window", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_account_window on usage_monitoring_event_projection_v1(account_key, timestamp_ms, event_id)`},
 	{"idx_usage_monitoring_event_projection_model_timestamp", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_model_timestamp on usage_monitoring_event_projection_v1(analytics_model, timestamp_ms desc, event_id desc)`},
+	{"idx_usage_monitoring_event_projection_codex_marker", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_codex_marker on usage_monitoring_event_projection_v1(timestamp_ms) where ` + usageprojection.CodexAccountMarkerSQL("")},
 	{"idx_usage_monitoring_header_latest_timestamp", usageMonitoringHeaderLatestTable, `create index if not exists idx_usage_monitoring_header_latest_timestamp on usage_monitoring_header_latest_v1(timestamp_ms desc, event_id desc)`},
 	{"idx_usage_event_identity_ledger_raw_event_id", usageEventIdentityLedger, `create index if not exists idx_usage_event_identity_ledger_raw_event_id on usage_event_identity_ledger(raw_event_id)`},
 	{"idx_usage_event_identity_ledger_bucket", usageEventIdentityLedger, `create index if not exists idx_usage_event_identity_ledger_bucket on usage_event_identity_ledger(bucket_ms)`},

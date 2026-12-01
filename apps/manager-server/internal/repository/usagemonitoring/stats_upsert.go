@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -62,15 +63,7 @@ func monitoringBandedEventsCTE(whereClause string) string {
 // silently merging conflicting Workspace evidence. Generic Codex project IDs
 // are not Workspace evidence and remain eligible for the daily fast path.
 func codexAccountDailyExcludedSQL(alias string) string {
-	column := func(name string) string {
-		if alias == "" {
-			return name
-		}
-		return alias + "." + name
-	}
-	provider := "lower(replace(trim(coalesce(nullif(trim(" + column("auth_provider_snapshot") + "), ''), " + column("provider") + ", '')), '_', '-'))"
-	project := "trim(coalesce(" + column("auth_project_id_snapshot") + ", ''))"
-	return provider + " = 'codex' and substr(" + project + ", 1, length('codex-account-id:v1:')) = 'codex-account-id:v1:'"
+	return usageprojection.CodexAccountMarkerSQL(alias)
 }
 
 func upsertAccountDailyBatch(ctx context.Context, tx *sql.Tx, revision string, afterID, throughID, nowMS int64) error {

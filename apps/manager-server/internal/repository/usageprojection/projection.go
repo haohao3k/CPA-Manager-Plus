@@ -390,3 +390,19 @@ func upsertHeaders(ctx context.Context, tx *sql.Tx, whereClause string, whereArg
 	_, err := tx.ExecContext(ctx, query, args...)
 	return err
 }
+
+// CodexAccountMarkerSQL matches Codex events that carry the legacy Workspace
+// provenance marker. Account stats re-read these events from the projection
+// for every full-day range, so the projection keeps a partial index on exactly
+// this expression; keep both in sync by building them from this function.
+func CodexAccountMarkerSQL(alias string) string {
+	column := func(name string) string {
+		if alias == "" {
+			return name
+		}
+		return alias + "." + name
+	}
+	provider := "lower(replace(trim(coalesce(nullif(trim(" + column("auth_provider_snapshot") + "), ''), " + column("provider") + ", '')), '_', '-'))"
+	project := "trim(coalesce(" + column("auth_project_id_snapshot") + ", ''))"
+	return provider + " = 'codex' and substr(" + project + ", 1, length('codex-account-id:v1:')) = 'codex-account-id:v1:'"
+}
