@@ -223,21 +223,40 @@ func sortedAccountWindowStats(grouped map[accountWindowStatKey]*AccountWindowMod
 
 func accountWindowEventSourceSQL(windows []AccountWindowUsageQuery, coverageEventID int64, projectionComplete bool, statsCoverageEventID int64, dailyAvailable bool) (string, []any) {
 	values := make([]string, 0, len(windows))
-	args := make([]any, 0, len(windows)*8+4)
+	args := make([]any, 0, len(windows)*10+8)
 	for _, window := range windows {
 		accountKey, legacyAccountKey := accountWindowKeys(window)
-		values = append(values, "(?, ?, ?, ?, ?, ?, ?, ?)")
-		args = append(args, window.RequestIndex, window.FromMS, window.ToMS, ceilDayMS(window.FromMS), floorDayMS(window.ToMS), accountKey, legacyAccountKey, accountWindowCanUseDaily(window))
+		useDaily := accountWindowCanUseDaily(window)
+		// [daily_from, daily_to) is the part the daily rollup answers for; it is
+		// empty (at to_ms) when the window reads only events.
+		dailyFromMS, dailyToMS := window.ToMS, window.ToMS
+		if fullStartMS, fullEndMS := ceilDayMS(window.FromMS), floorDayMS(window.ToMS); dailyAvailable && useDaily && fullStartMS < fullEndMS {
+			dailyFromMS, dailyToMS = fullStartMS, fullEndMS
+		}
+		values = append(values, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		args = append(args, window.RequestIndex, window.FromMS, window.ToMS, ceilDayMS(window.FromMS), floorDayMS(window.ToMS), accountKey, legacyAccountKey, useDaily, dailyFromMS, dailyToMS)
 	}
 	rawIdentity := usageidentity.SQLAccountKeyExpression("e")
-	query := `with window_targets(request_index, from_ms, to_ms, full_start_ms, full_end_ms, account_key, legacy_account_key, use_daily) as (values ` + strings.Join(values, ",") + `)
+	query := `with window_targets(request_index, from_ms, to_ms, full_start_ms, full_end_ms, account_key, legacy_account_key, use_daily, daily_from_ms, daily_to_ms) as (values ` + strings.Join(values, ",") + `)`
+	// Each branch narrows by index columns alone. One predicate spanning edges,
+	// tail and marker would fetch every row of the full days only to drop it.
+	branch := func(accountColumn, condition string) string {
+		return `
 	select w.request_index, p.requested_model as model, p.analytics_model, p.resolved_model, p.service_tier, p.failed,
 		p.normalized_total_input_tokens, p.output_tokens, p.cached_tokens, p.cache_tokens, p.cache_read_tokens, p.cache_creation_tokens, p.total_tokens, p.timestamp_ms
-	from window_targets w join usage_monitoring_event_projection_v1 p on p.event_id <= ? and p.timestamp_ms >= w.from_ms and p.timestamp_ms < w.to_ms and p.account_key in (w.account_key, w.legacy_account_key)`
+	from window_targets w cross join usage_monitoring_event_projection_v1 p on p.event_id <= ? and ` + accountColumn + ` in (w.account_key, w.legacy_account_key) and ` + condition
+	}
+	query += branch("p.account_key", "p.timestamp_ms >= w.from_ms and p.timestamp_ms < w.daily_from_ms")
 	args = append(args, coverageEventID)
 	if dailyAvailable {
-		query += ` and (w.use_daily = 0 or p.timestamp_ms < w.full_start_ms or p.timestamp_ms >= w.full_end_ms or p.event_id > ? or (` + codexAccountDailyExcludedSQL("p") + `))`
-		args = append(args, statsCoverageEventID)
+		query += " union all" + branch("p.account_key", "p.timestamp_ms >= w.daily_to_ms and p.timestamp_ms < w.to_ms")
+		args = append(args, coverageEventID)
+		query += " union all" + branch("p.account_key", "p.timestamp_ms >= w.daily_from_ms and p.timestamp_ms < w.daily_to_ms and p.event_id > ?")
+		args = append(args, coverageEventID, statsCoverageEventID)
+		// "+" keeps the planner off the account index so that the sparse marker
+		// index drives this branch.
+		query += " union all" + branch("+p.account_key", "p.timestamp_ms >= w.daily_from_ms and p.timestamp_ms < w.daily_to_ms and p.event_id <= ? and "+codexAccountDailyExcludedSQL("p"))
+		args = append(args, coverageEventID, statsCoverageEventID)
 	}
 	if projectionComplete {
 		return query, args
