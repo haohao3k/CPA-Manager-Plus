@@ -1,12 +1,15 @@
 package collector
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1102,6 +1105,82 @@ func TestManagerSkipsUsageControlPayloadsAndRefreshesSnapshots(t *testing.T) {
 		manager.snapshotResolver.snapshots != nil ||
 		manager.snapshotResolver.ambiguous != nil {
 		t.Fatalf("snapshot cache was not cleared: %#v", manager.snapshotResolver)
+	}
+}
+
+// CPA keeps usage published while nobody is subscribed (for example across a
+// Manager Server restart) in its queue and never replays it to a subscriber.
+func TestManagerCollectsUsageQueuedBeforeSubscribe(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	var popped atomic.Bool
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeUsageRESP(conn, &popped,
+				`{"timestamp":"2026-05-06T00:00:00Z","model":"gpt-test","endpoint":"POST /v1/chat/completions","auth_index":"auth-1","input_tokens":1,"output_tokens":2}`)
+		}
+	}()
+	upstreamURL := "http://" + listener.Addr().String()
+
+	db := newTestStore(t)
+	manager := NewManager(testConfig(t, "subscribe"), db)
+	manager.snapshotResolver.baseURL = upstreamURL
+	manager.snapshotResolver.managementKey = "management-key"
+	manager.snapshotResolver.expiresAt = time.Now().Add(time.Minute)
+	manager.snapshotResolver.snapshots = map[string]authSnapshot{"auth-1": {Account: "alice@example.com"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{CPAUpstreamURL: upstreamURL, ManagementKey: "management-key"})
+
+	waitFor(t, func() bool {
+		events, err := db.RecentEvents(context.Background(), 10)
+		return err == nil && len(events) == 1 && events[0].AccountSnapshot == "alice@example.com"
+	})
+}
+
+// serveFakeUsageRESP holds one payload in the queue and publishes nothing.
+func serveFakeUsageRESP(conn net.Conn, popped *atomic.Bool, queued string) {
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	for {
+		header, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		count, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(header, "*")))
+		args := make([]string, 0, count)
+		for i := 0; i < count; i++ {
+			if _, err := reader.ReadString('\n'); err != nil {
+				return
+			}
+			value, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			args = append(args, strings.TrimSuffix(value, "\r\n"))
+		}
+		if len(args) == 0 {
+			continue
+		}
+		switch args[0] {
+		case "AUTH":
+			fmt.Fprint(conn, "+OK\r\n")
+		case "SUBSCRIBE":
+			fmt.Fprintf(conn, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(args[1]), args[1])
+		case "RPOP":
+			if popped.CompareAndSwap(false, true) {
+				fmt.Fprintf(conn, "*1\r\n$%d\r\n%s\r\n", len(queued), queued)
+			} else {
+				fmt.Fprint(conn, "*0\r\n")
+			}
+		}
 	}
 }
 

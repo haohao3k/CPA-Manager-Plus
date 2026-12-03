@@ -213,6 +213,13 @@ func (m *Manager) runSubscribe(ctx context.Context, cfg RuntimeConfig, mode stri
 			status.LastError = ""
 		})
 
+		// CPA queues usage while nobody is subscribed, for example across our own
+		// restart, and never replays it. Collect it only after subscribing so no
+		// event can fall between the two; newer ones wait on the subscription.
+		if err := m.drainBacklog(ctx, cfg, channel); err != nil && ctx.Err() == nil {
+			log.Printf("collect queued usage: %v", err)
+		}
+
 		err = m.consumeSubscribe(ctx, cfg, client)
 		_ = client.Close()
 		if ctx.Err() != nil {
@@ -224,6 +231,28 @@ func (m *Manager) runSubscribe(ctx context.Context, cfg RuntimeConfig, mode stri
 			backoff = nextBackoff(backoff)
 		}
 	}
+}
+
+func (m *Manager) drainBacklog(ctx context.Context, cfg RuntimeConfig, queue string) error {
+	client, err := resp.Dial(cfg.CPAUpstreamURL, cfg.TLSSkipVerify)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	if err := client.Auth(cfg.ManagementKey); err != nil {
+		return err
+	}
+	popSide := valueOr(cfg.PopSide, m.base.PopSide)
+	for ctx.Err() == nil {
+		items, err := client.Pop(queue, popSide, m.batchSize(cfg))
+		if err != nil || len(items) == 0 {
+			return err
+		}
+		if err := m.processItems(ctx, cfg, items); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, client *resp.Client) error {
