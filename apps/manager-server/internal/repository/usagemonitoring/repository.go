@@ -83,6 +83,9 @@ func (r *repository) CatchUpProjection(ctx context.Context, limit int, nowMS int
 }
 
 func (r *repository) CatchUpStats(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error) {
+	if err := r.rewriteStatsFormat(ctx, nowMS); err != nil {
+		return CatchUpResult{}, err
+	}
 	return r.catchUp(ctx, StatsRollupName, limit, nowMS, func(ctx context.Context, tx *sql.Tx, revision string, afterID, throughID, updatedAtMS int64) error {
 		if err := upsertAccountDailyBatch(ctx, tx, revision, afterID, throughID, updatedAtMS); err != nil {
 			return err
