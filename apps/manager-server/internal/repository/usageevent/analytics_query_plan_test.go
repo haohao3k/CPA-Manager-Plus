@@ -2,6 +2,7 @@ package usageevent
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,11 +23,17 @@ func TestFullRangeAnalyticsScansUseCoveringIndex(t *testing.T) {
 	}
 
 	where, args := analyticsWhere(AnalyticsFilter{FromMS: 1, ToMS: 2, IncludeFailed: true})
-	for name, query := range map[string]string{
-		"heatmap":          heatmapQuery(where),
-		"credential stats": credentialModelStatsQuery(where),
+	// The per-key trend narrows by API key, which the latency-only index lacks.
+	keyWhere, keyArgs := analyticsWhere(AnalyticsFilter{FromMS: 1, ToMS: 2, APIKeyHashes: []string{"key"}})
+	for name, scan := range map[string]struct {
+		query string
+		args  []any
+	}{
+		"heatmap":                     {heatmapQuery(where), args},
+		"credential stats":            {credentialModelStatsQuery(where), args},
+		"API key latency percentiles": {fmt.Sprintf(latencyPerfSQL(t, "LatencyPercentilesWithFilter"), keyWhere), keyArgs},
 	} {
-		rows, err := db.Query("explain query plan "+query, args...)
+		rows, err := db.Query("explain query plan "+scan.query, scan.args...)
 		if err != nil {
 			t.Fatalf("explain %s: %v", name, err)
 		}

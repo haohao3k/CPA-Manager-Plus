@@ -134,7 +134,7 @@ var derivedIndexStatements = []struct {
 	{"idx_usage_events_analytics_cover", "usage_events", `create index if not exists idx_usage_events_analytics_cover on usage_events(
 		timestamp_ms, model, requested_model, resolved_model, normalized_total_input_tokens, input_tokens, service_tier,
 		api_key_hash, auth_provider_snapshot, provider, failed, output_tokens, cached_tokens, cache_tokens,
-		cache_read_tokens, cache_creation_tokens, total_tokens, reasoning_tokens, latency_ms,
+		cache_read_tokens, cache_creation_tokens, total_tokens, reasoning_tokens, latency_ms, ttft_ms,
 		auth_file_snapshot, auth_index, source, source_hash, account_snapshot, auth_label_snapshot,
 		auth_account_id_snapshot, auth_project_id_snapshot)`},
 	{"idx_usage_events_ts_latency_ttft_cover", "usage_events", `create index if not exists idx_usage_events_ts_latency_ttft_cover on usage_events(timestamp_ms, latency_ms, ttft_ms)`},
