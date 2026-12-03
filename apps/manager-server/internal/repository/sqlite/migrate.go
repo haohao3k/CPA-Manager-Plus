@@ -1080,6 +1080,9 @@ func Migrate(db *sql.DB) error {
 	if err := ensureDashboardHourlyRollupFormatVersion(db); err != nil {
 		return err
 	}
+	if err := ensureUsageAnalyticsHourly(db); err != nil {
+		return err
+	}
 	return ensureModelPriceColumns(db)
 }
 
@@ -1567,6 +1570,7 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 		"usage_pricing_rollup_state",
 		"usage_data_migrations",
 		derivedDeferredIndexesTable,
+		"usage_analytics_hourly_v1",
 	}
 	placeholders := make([]string, len(existingTables))
 	args := make([]any, len(existingTables))
@@ -1643,6 +1647,13 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 	}
 	if present[derivedDeferredIndexesTable] {
 		statements = append(statements, `delete from `+derivedDeferredIndexesTable)
+	}
+	if present["usage_analytics_hourly_v1"] {
+		// ensureUsageAnalyticsHourly re-creates the state row as an empty cube.
+		statements = append(statements,
+			`delete from usage_analytics_hourly_v1`,
+			`delete from usage_analytics_hourly_dirty_v1`,
+			`delete from usage_monitoring_rollup_state where rollup_name = 'analytics_hourly_v1'`)
 	}
 	for _, statement := range statements {
 		if _, err := tx.Exec(statement); err != nil {

@@ -3762,8 +3762,8 @@ func assertEmptyUsageDerivedState(t *testing.T, db *sql.DB) {
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate reset monitoring state: %v", err)
 	}
-	if monitoringStates != 4 {
-		t.Fatalf("reset monitoring state rows = %d, want 4", monitoringStates)
+	if monitoringStates != 5 {
+		t.Fatalf("reset monitoring state rows = %d, want 5", monitoringStates)
 	}
 	var searchReady int
 	if err := db.QueryRow(`select ready from usage_monitoring_search_index_state where id = 1`).Scan(&searchReady); err != nil {

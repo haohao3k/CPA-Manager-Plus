@@ -17,6 +17,7 @@ import (
 var ErrInvalidEventHash = usage.ErrInvalidEventHash
 
 type Repository interface {
+	AnalyticsCubeServes(ctx context.Context, filter AnalyticsFilter) (bool, error)
 	InsertBatch(ctx context.Context, events []model.UsageEvent) (model.InsertResult, error)
 	ExistingEventHashes(ctx context.Context, hashes []string) (map[string]struct{}, error)
 	ResolveCodexLegacyAccountKey(ctx context.Context, fields usageidentity.Fields) (string, bool, error)

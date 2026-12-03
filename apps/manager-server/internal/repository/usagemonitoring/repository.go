@@ -25,6 +25,7 @@ var ErrUnsupportedSchema = errors.New("unsupported usage monitoring rollup schem
 type Repository interface {
 	CatchUpProjection(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error)
 	CatchUpStats(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error)
+	CatchUpAnalyticsCube(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error)
 	CatchUpMetadata(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error)
 	CatchUpCodexLegacyIdentityEvidence(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error)
 	RecordFailure(ctx context.Context, rollupName string, rollupErr error, nowMS int64) error
@@ -88,6 +89,40 @@ func (r *repository) CatchUpStats(ctx context.Context, limit int, nowMS int64) (
 		}
 		return upsertAPIKeyDailyBatch(ctx, tx, revision, afterID, throughID, updatedAtMS)
 	})
+}
+
+// analyticsCubeRepairHours bounds one repair transaction.
+const analyticsCubeRepairHours = 4
+
+func (r *repository) CatchUpAnalyticsCube(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error) {
+	dirtyLeft, err := r.repairAnalyticsCube(ctx)
+	if err != nil {
+		return CatchUpResult{}, err
+	}
+	result, err := r.catchUp(ctx, usageevent.AnalyticsCubeRollupName, limit, nowMS, func(ctx context.Context, tx *sql.Tx, _ string, afterID, throughID, _ int64) error {
+		return usageevent.UpsertAnalyticsCubeRange(ctx, tx, afterID, throughID)
+	})
+	if err == nil && dirtyLeft > 0 {
+		result.Pending, result.ContinueSoon = true, true
+	}
+	return result, err
+}
+
+func (r *repository) repairAnalyticsCube(ctx context.Context) (int, error) {
+	if err := r.acquireCatchUp(ctx); err != nil {
+		return 0, err
+	}
+	defer r.releaseCatchUp()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	left, err := usageevent.RepairAnalyticsCube(ctx, tx, analyticsCubeRepairHours)
+	if err != nil {
+		return 0, err
+	}
+	return left, tx.Commit()
 }
 
 func (r *repository) CatchUpMetadata(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error) {
@@ -154,7 +189,7 @@ func (r *repository) catchUp(
 	revision := state.StructureRevision
 	rebuilt := state.CoverageEventID < state.TargetEventID &&
 		(state.Status == "pending" || state.Status == "rebuilding" || state.Status == "clearing")
-	if rollupName == StatsRollupName {
+	if rollupName == StatsRollupName || rollupName == usageevent.AnalyticsCubeRollupName {
 		revision, err = currentStructureRevision(ctx, tx)
 	} else if rollupName == ProjectionRollupName {
 		revision = usageidentity.MonitoringProjectionStructureRevision()
@@ -307,7 +342,7 @@ func (r *repository) RecordFailure(ctx context.Context, rollupName string, rollu
 	if rollupErr == nil || nowMS <= 0 {
 		return nil
 	}
-	if rollupName != StatsRollupName && rollupName != MetadataRollupName && rollupName != ProjectionRollupName && rollupName != usageevent.CodexLegacyIdentityRollupName {
+	if rollupName != StatsRollupName && rollupName != MetadataRollupName && rollupName != ProjectionRollupName && rollupName != usageevent.CodexLegacyIdentityRollupName && rollupName != usageevent.AnalyticsCubeRollupName {
 		return fmt.Errorf("unknown usage monitoring rollup %q", rollupName)
 	}
 	if sqliteutil.IsBusyError(rollupErr) {
@@ -417,6 +452,10 @@ func resetForRevision(ctx context.Context, tx *sql.Tx, rollupName, revision stri
 	); err != nil {
 		return err
 	}
+	if rollupName == usageevent.AnalyticsCubeRollupName {
+		// The cube is small enough to drop at once, atomically with the watermark.
+		return usageevent.ClearAnalyticsCube(ctx, tx)
+	}
 	if rollupName != ProjectionRollupName {
 		return nil
 	}
@@ -478,6 +517,9 @@ func setSearchIndexReady(ctx context.Context, tx *sql.Tx, rollupName string, rea
 func expectedSchemaVersion(rollupName string) int {
 	if rollupName == usageevent.CodexLegacyIdentityRollupName {
 		return usageevent.CodexLegacyIdentityEvidenceSchemaVersion
+	}
+	if rollupName == usageevent.AnalyticsCubeRollupName {
+		return usageevent.AnalyticsCubeSchemaVersion
 	}
 	return SchemaVersion
 }

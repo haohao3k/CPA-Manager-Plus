@@ -2323,7 +2323,18 @@ func (s *Service) accountModelStats(ctx context.Context, filter store.AnalyticsF
 	return rows, err
 }
 
+// Each *WithSource below prefers the analytics cube while it covers the whole
+// range: its cost does not grow with the number of events. The retained rollups
+// still hold the history once raw events have been deleted.
 func (s *Service) accountModelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.AccountModelStat, bool, error) {
+	complete, err := s.store.AnalyticsCubeComplete(ctx, filter)
+	if err != nil {
+		return nil, false, err
+	}
+	if complete {
+		rows, err := s.store.AccountModelStatsWithFilter(ctx, filter)
+		return rows, true, err
+	}
 	if rows, available := s.monitoringReader.AccountStats(ctx, filter); available {
 		return rows, true, nil
 	}
@@ -2337,6 +2348,14 @@ func (s *Service) apiKeyModelStats(ctx context.Context, filter store.AnalyticsFi
 }
 
 func (s *Service) apiKeyModelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.APIKeyModelStat, bool, error) {
+	complete, err := s.store.AnalyticsCubeComplete(ctx, filter)
+	if err != nil {
+		return nil, false, err
+	}
+	if complete {
+		rows, err := s.store.APIKeyModelStatsWithFilter(ctx, filter)
+		return rows, true, err
+	}
 	if rows, available := s.monitoringReader.APIKeyStats(ctx, filter); available {
 		return rows, true, nil
 	}
@@ -2350,6 +2369,14 @@ func (s *Service) channelModelStats(ctx context.Context, filter store.AnalyticsF
 }
 
 func (s *Service) channelModelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.ChannelModelStat, bool, error) {
+	complete, err := s.store.AnalyticsCubeComplete(ctx, filter)
+	if err != nil {
+		return nil, false, err
+	}
+	if complete {
+		rows, err := s.store.AccountModelStatsWithFilter(ctx, filter)
+		return channelModelStatsFromAccountStats(rows), true, err
+	}
 	if rows, available := s.monitoringReader.AccountStats(ctx, filter); available {
 		return channelModelStatsFromAccountStats(rows), true, nil
 	}
@@ -2472,6 +2499,14 @@ func (s *Service) aggregate(ctx context.Context, filter store.AnalyticsFilter) (
 }
 
 func (s *Service) aggregateWithSource(ctx context.Context, filter store.AnalyticsFilter) (store.Aggregate, bool, error) {
+	complete, err := s.store.AnalyticsCubeComplete(ctx, filter)
+	if err != nil {
+		return store.Aggregate{}, false, err
+	}
+	if complete {
+		aggregate, err := s.store.AggregateWithFilter(ctx, filter)
+		return aggregate, true, err
+	}
 	if aggregate, available := s.monitoringReader.Aggregate(ctx, filter); available {
 		return aggregate, true, nil
 	}
@@ -2485,6 +2520,14 @@ func (s *Service) modelStats(ctx context.Context, filter store.AnalyticsFilter) 
 }
 
 func (s *Service) modelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.ModelStat, bool, error) {
+	complete, err := s.store.AnalyticsCubeComplete(ctx, filter)
+	if err != nil {
+		return nil, false, err
+	}
+	if complete {
+		rows, err := s.store.ModelStatsWithFilter(ctx, filter, 0)
+		return rows, true, err
+	}
 	if rows, available := s.monitoringReader.ModelStats(ctx, filter); available {
 		return rows, true, nil
 	}

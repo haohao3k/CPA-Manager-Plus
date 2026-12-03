@@ -489,25 +489,31 @@ type HeaderSnapshot struct {
 }
 
 func (r *repository) AggregateWithFilter(ctx context.Context, filter AnalyticsFilter) (Aggregate, error) {
-	where, args := analyticsWhere(filter)
-	row := r.db.QueryRowContext(ctx, `select
-	count(*) as calls,
-	sum(case when failed = 0 then 1 else 0 end),
-	sum(case when failed = 1 then 1 else 0 end),
-	coalesce(sum(`+normalizedInputExpr+`), 0),
+	rows, err := r.queryFacts(ctx, filter, "", nil, `select
+	coalesce(sum(calls), 0),
+	sum(case when failed = 0 then calls else 0 end),
+	sum(case when failed = 1 then calls else 0 end),
+	coalesce(sum(input_tokens), 0),
 	coalesce(sum(output_tokens), 0),
 	coalesce(sum(reasoning_tokens), 0),
-	coalesce(sum(`+compatCachedExpr+`), 0),
+	coalesce(sum(cached_tokens), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
 	coalesce(sum(total_tokens), 0),
-	avg(nullif(latency_ms, 0)),
-	coalesce(sum(case when total_tokens = 0 and failed = 0 then 1 else 0 end), 0)
-from usage_events `+where, args...)
+	sum(latency_sum_ms) * 1.0 / nullif(sum(latency_samples), 0),
+	coalesce(sum(zero_token_calls), 0)
+from facts`)
+	if err != nil {
+		return Aggregate{}, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return Aggregate{}, rows.Err()
+	}
 
 	var agg Aggregate
 	var success, failure sql.NullInt64
-	if err := row.Scan(
+	if err := rows.Scan(
 		&agg.TotalCalls,
 		&success,
 		&failure,
@@ -529,33 +535,11 @@ from usage_events `+where, args...)
 }
 
 func (r *repository) ModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter, limit int) ([]ModelStat, error) {
-	where, args := analyticsWhere(filter)
-	query := pricingBandedUsageEventsCTE + `
-select
-	analytics_model_value as model,
-	billing_model_value as billing_model,
-	pricing_model_value,
-	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-	count(*) as calls,
-	sum(case when failed = 0 then 1 else 0 end) as success,
-	coalesce(sum(` + normalizedInputExpr + `), 0),
-	coalesce(sum(output_tokens), 0),
-	coalesce(sum(reasoning_tokens), 0),
-	coalesce(sum(` + compatCachedExpr + `), 0),
-	coalesce(sum(cache_read_tokens), 0),
-	coalesce(sum(cache_creation_tokens), 0),
-	coalesce(sum(` + longInputExpr + `), 0),
-	coalesce(sum(` + longOutputExpr + `), 0),
-	coalesce(sum(` + longCachedExpr + `), 0),
-	coalesce(sum(` + longCacheReadExpr + `), 0),
-	coalesce(sum(` + longCacheCreationExpr + `), 0),
-	coalesce(sum(total_tokens), 0)
-from banded_usage_events ` + where + `
-group by analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
-order by calls desc`
+	var rows *sql.Rows
+	var err error
 	if limit > 0 {
-		query = pricingBandedUsageEventsCTE + `, filtered as (
+		where, args := analyticsWhere(filter)
+		query := pricingBandedUsageEventsCTE + `, filtered as (
 	select * from banded_usage_events ` + where + `
 ),
 top_models as (
@@ -589,9 +573,32 @@ from filtered f
 join top_models t on t.model = f.analytics_model_value
 group by f.analytics_model_value, billing_model, f.pricing_model_value, f.context_threshold_tokens_value, coalesce(f.service_tier, '')
 order by max(t.model_calls) desc, f.analytics_model_value, calls desc`
-		args = append(args, limit)
+		rows, err = r.db.QueryContext(ctx, query, append(args, limit)...)
+	} else {
+		rows, err = r.queryFacts(ctx, filter, "", nil, `select
+	analytics_model_value as model,
+	billing_model_value as billing_model,
+	pricing_model_value,
+	context_threshold_tokens_value,
+	service_tier,
+	sum(calls) as calls,
+	sum(case when failed = 0 then calls else 0 end) as success,
+	coalesce(sum(input_tokens), 0),
+	coalesce(sum(output_tokens), 0),
+	coalesce(sum(reasoning_tokens), 0),
+	coalesce(sum(cached_tokens), 0),
+	coalesce(sum(cache_read_tokens), 0),
+	coalesce(sum(cache_creation_tokens), 0),
+	coalesce(sum(long_input_tokens), 0),
+	coalesce(sum(long_output_tokens), 0),
+	coalesce(sum(long_cached_tokens), 0),
+	coalesce(sum(long_cache_read_tokens), 0),
+	coalesce(sum(long_cache_creation_tokens), 0),
+	coalesce(sum(total_tokens), 0)
+from facts
+group by analytics_model_value, billing_model_value, pricing_model_value, context_threshold_tokens_value, service_tier
+order by calls desc`)
 	}
-	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -629,27 +636,31 @@ order by max(t.model_calls) desc, f.analytics_model_value, calls desc`
 }
 
 func (r *repository) TimelineWithFilter(ctx context.Context, filter AnalyticsFilter, granularity string, location *time.Location) ([]TimelinePoint, error) {
-	where, args := analyticsWhere(filter)
-	query := fmt.Sprintf(pricingBandedUsageEventsCTE+`
-select
+	rows, err := r.queryFacts(ctx, filter, analyticsBucketGranularity(granularity), location, `select
 	timestamp_ms,
 	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-		failed,
-		`+normalizedInputExpr+`,
+	service_tier,
+	calls,
+	failed,
+	input_tokens,
 	output_tokens,
 	reasoning_tokens,
-	`+compatCachedExpr+`,
+	cached_tokens,
 	cache_read_tokens,
 	cache_creation_tokens,
+	long_input_tokens,
+	long_output_tokens,
+	long_cached_tokens,
+	long_cache_read_tokens,
+	long_cache_creation_tokens,
 	total_tokens,
-	latency_ms
-from banded_usage_events %s
-order by timestamp_ms, analytics_model_value`, where)
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	latency_sum_ms,
+	latency_samples
+from facts
+order by timestamp_ms, analytics_model_value`)
 	if err != nil {
 		return nil, err
 	}
@@ -672,8 +683,8 @@ order by timestamp_ms, analytics_model_value`, where)
 		var pricingModel string
 		var serviceTier string
 		var contextThresholdTokens int64
-		var failed int
-		var latency sql.NullFloat64
+		var calls, failed, latencySum, latencySamples int64
+		var long usage.LongContextTokens
 		var inputTokens int64
 		var outputTokens int64
 		var reasoningTokens int64
@@ -688,6 +699,7 @@ order by timestamp_ms, analytics_model_value`, where)
 			&pricingModel,
 			&contextThresholdTokens,
 			&serviceTier,
+			&calls,
 			&failed,
 			&inputTokens,
 			&outputTokens,
@@ -695,8 +707,14 @@ order by timestamp_ms, analytics_model_value`, where)
 			&cachedTokens,
 			&cacheReadTokens,
 			&cacheCreationTokens,
+			&long.LongInputTokens,
+			&long.LongOutputTokens,
+			&long.LongCachedTokens,
+			&long.LongCacheReadTokens,
+			&long.LongCacheCreationTokens,
 			&totalTokens,
-			&latency,
+			&latencySum,
+			&latencySamples,
 		); err != nil {
 			return nil, err
 		}
@@ -723,12 +741,12 @@ order by timestamp_ms, analytics_model_value`, where)
 			grouped[mapKey] = point
 			order = append(order, mapKey)
 		}
-		point.Calls += 1
+		point.Calls += calls
 		point.Tokens += totalTokens
 		if failed != 0 {
-			point.Failure += 1
+			point.Failure += calls
 		} else {
-			point.Success += 1
+			point.Success += calls
 		}
 		point.InputTokens += inputTokens
 		point.OutputTokens += outputTokens
@@ -736,11 +754,9 @@ order by timestamp_ms, analytics_model_value`, where)
 		point.CachedTokens += cachedTokens
 		point.CacheReadTokens += cacheReadTokens
 		point.CacheCreationTokens += cacheCreationTokens
-		point.AddIfLongContext(inputTokens, outputTokens, cachedTokens, cacheReadTokens, cacheCreationTokens)
-		if latency.Valid && latency.Float64 > 0 {
-			point.AvgLatencyMS.Float64 += latency.Float64
-			point.LatencySamples += 1
-		}
+		addLongContext(&point.LongContextTokens, long)
+		point.AvgLatencyMS.Float64 += float64(latencySum)
+		point.LatencySamples += latencySamples
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -761,28 +777,32 @@ func (r *repository) APIKeyTimelineWithFilter(ctx context.Context, filter Analyt
 	if len(normalizeFilterValues(filter.APIKeyHashes)) == 0 && strings.TrimSpace(filter.SearchAPIKeyHash) == "" {
 		return nil, nil
 	}
-	where, args := analyticsWhere(filter)
-	query := fmt.Sprintf(pricingBandedUsageEventsCTE+`
-select
+	rows, err := r.queryFacts(ctx, filter, analyticsBucketGranularity(granularity), location, `select
 	timestamp_ms,
-	coalesce(api_key_hash, ''),
+	api_key_hash,
 	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
+	service_tier,
+	calls,
 	failed,
-	`+normalizedInputExpr+`,
+	input_tokens,
 	output_tokens,
 	reasoning_tokens,
-	`+compatCachedExpr+`,
+	cached_tokens,
 	cache_read_tokens,
 	cache_creation_tokens,
+	long_input_tokens,
+	long_output_tokens,
+	long_cached_tokens,
+	long_cache_read_tokens,
+	long_cache_creation_tokens,
 	total_tokens,
-	latency_ms
-from banded_usage_events %s
-order by timestamp_ms, api_key_hash, analytics_model_value`, where)
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	latency_sum_ms,
+	latency_samples
+from facts
+order by timestamp_ms, api_key_hash, analytics_model_value`)
 	if err != nil {
 		return nil, err
 	}
@@ -802,8 +822,8 @@ order by timestamp_ms, api_key_hash, analytics_model_value`, where)
 	for rows.Next() {
 		var timestampMS int64
 		var point APIKeyTimelinePoint
-		var failed int
-		var latency sql.NullFloat64
+		var calls, failed, latencySum, latencySamples int64
+		var long usage.LongContextTokens
 		var totalTokens int64
 		if err := rows.Scan(
 			&timestampMS,
@@ -813,6 +833,7 @@ order by timestamp_ms, api_key_hash, analytics_model_value`, where)
 			&point.PricingModel,
 			&point.ContextThresholdTokens,
 			&point.ServiceTier,
+			&calls,
 			&failed,
 			&point.InputTokens,
 			&point.OutputTokens,
@@ -820,8 +841,14 @@ order by timestamp_ms, api_key_hash, analytics_model_value`, where)
 			&point.CachedTokens,
 			&point.CacheReadTokens,
 			&point.CacheCreationTokens,
+			&long.LongInputTokens,
+			&long.LongOutputTokens,
+			&long.LongCachedTokens,
+			&long.LongCacheReadTokens,
+			&long.LongCacheCreationTokens,
 			&totalTokens,
-			&latency,
+			&latencySum,
+			&latencySamples,
 		); err != nil {
 			return nil, err
 		}
@@ -847,12 +874,12 @@ order by timestamp_ms, api_key_hash, analytics_model_value`, where)
 			grouped[mapKey] = entry
 			order = append(order, mapKey)
 		}
-		entry.Calls += 1
+		entry.Calls += calls
 		entry.Tokens += totalTokens
 		if failed != 0 {
-			entry.Failure += 1
+			entry.Failure += calls
 		} else {
-			entry.Success += 1
+			entry.Success += calls
 		}
 		entry.InputTokens += point.InputTokens
 		entry.OutputTokens += point.OutputTokens
@@ -860,11 +887,9 @@ order by timestamp_ms, api_key_hash, analytics_model_value`, where)
 		entry.CachedTokens += point.CachedTokens
 		entry.CacheReadTokens += point.CacheReadTokens
 		entry.CacheCreationTokens += point.CacheCreationTokens
-		entry.AddIfLongContext(point.InputTokens, point.OutputTokens, point.CachedTokens, point.CacheReadTokens, point.CacheCreationTokens)
-		if latency.Valid && latency.Float64 > 0 {
-			entry.AvgLatencyMS.Float64 += latency.Float64
-			entry.LatencySamples += 1
-		}
+		addLongContext(&entry.LongContextTokens, long)
+		entry.AvgLatencyMS.Float64 += float64(latencySum)
+		entry.LatencySamples += latencySamples
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -882,6 +907,13 @@ order by timestamp_ms, api_key_hash, analytics_model_value`, where)
 }
 
 func (r *repository) LatencyPercentilesWithFilter(ctx context.Context, filter AnalyticsFilter, granularity string, location *time.Location) ([]LatencyPercentiles, error) {
+	source, err := r.factSource(ctx, filter, analyticsBucketGranularity(granularity), location)
+	if err != nil {
+		return nil, err
+	}
+	if source.cube {
+		return r.cubeLatencyPercentiles(ctx, source, granularity, location)
+	}
 	where, args := analyticsWhere(filter)
 	query := fmt.Sprintf(`select
 	timestamp_ms,
@@ -944,6 +976,13 @@ order by timestamp_ms`, where)
 }
 
 func (r *repository) LatencySummaryWithFilter(ctx context.Context, filter AnalyticsFilter) (LatencySummary, error) {
+	source, err := r.factSource(ctx, filter, "", nil)
+	if err != nil {
+		return LatencySummary{}, err
+	}
+	if source.cube {
+		return r.cubeLatencySummary(ctx, source)
+	}
 	where, args := analyticsWhere(filter)
 	query := fmt.Sprintf(`with samples(kind, value) as (
 	select 'latency', latency_ms from usage_events %s and latency_ms > 0
@@ -989,6 +1028,45 @@ where sample_number = ((sample_count * 95) + 99) / 100`, where, where)
 	return summary, nil
 }
 
+func (r *repository) cubeLatencyPercentiles(ctx context.Context, source factSource, granularity string, location *time.Location) ([]LatencyPercentiles, error) {
+	buckets, err := r.cubeLatencySamples(ctx, source, func(timestampMS int64) int64 {
+		return usage.AnalyticsBucketMS(timestampMS, granularity, location)
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]LatencyPercentiles, 0, len(buckets))
+	for bucketMS, samples := range buckets {
+		point := LatencyPercentiles{BucketMS: bucketMS}
+		if value, ok := nearestRank95(samples.latency); ok {
+			point.P95LatencyMS = sql.NullFloat64{Float64: value, Valid: true}
+		}
+		if value, ok := nearestRank95(samples.ttft); ok {
+			point.P95TTFTMS = sql.NullFloat64{Float64: value, Valid: true}
+		}
+		result = append(result, point)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].BucketMS < result[j].BucketMS })
+	return result, nil
+}
+
+func (r *repository) cubeLatencySummary(ctx context.Context, source factSource) (LatencySummary, error) {
+	buckets, err := r.cubeLatencySamples(ctx, source, func(int64) int64 { return 0 })
+	if err != nil {
+		return LatencySummary{}, err
+	}
+	var summary LatencySummary
+	if samples := buckets[0]; samples != nil {
+		if value, ok := nearestRank95(samples.latency); ok {
+			summary.P95LatencyMS = sql.NullFloat64{Float64: value, Valid: true}
+		}
+		if value, ok := nearestRank95(samples.ttft); ok {
+			summary.P95TTFTMS = sql.NullFloat64{Float64: value, Valid: true}
+		}
+	}
+	return summary, nil
+}
+
 func percentile95(values []float64) (float64, bool) {
 	if len(values) == 0 {
 		return 0, false
@@ -1008,10 +1086,9 @@ func (r *repository) HourlyDistributionWithFilter(ctx context.Context, filter An
 	if location == nil {
 		location = time.UTC
 	}
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, `select timestamp_ms, total_tokens
-from usage_events `+where+`
-order by timestamp_ms`, args...)
+	rows, err := r.queryFacts(ctx, filter, "hour", location, `select timestamp_ms, calls, total_tokens
+from facts
+order by timestamp_ms`)
 	if err != nil {
 		return nil, err
 	}
@@ -1020,8 +1097,8 @@ order by timestamp_ms`, args...)
 	pointsByHour := map[int]*HourlyPoint{}
 	for rows.Next() {
 		var timestampMS int64
-		var totalTokens int64
-		if err := rows.Scan(&timestampMS, &totalTokens); err != nil {
+		var calls, totalTokens int64
+		if err := rows.Scan(&timestampMS, &calls, &totalTokens); err != nil {
 			return nil, err
 		}
 		hour := time.UnixMilli(timestampMS).In(location).Hour()
@@ -1030,7 +1107,7 @@ order by timestamp_ms`, args...)
 			point = &HourlyPoint{Hour: hour}
 			pointsByHour[hour] = point
 		}
-		point.Calls += 1
+		point.Calls += calls
 		point.Tokens += totalTokens
 	}
 	if err := rows.Err(); err != nil {
@@ -1263,39 +1340,41 @@ order by value`, args...)
 	return values, rows.Err()
 }
 
-func heatmapQuery(where string) string {
-	return pricingBandedUsageEventsCTE + `
-select
+const heatmapSelect = `select
 	timestamp_ms,
 	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-	coalesce(api_key_hash, ''),
-		coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
-		failed,
-		` + normalizedInputExpr + `,
+	service_tier,
+	api_key_hash,
+	coalesce(nullif(auth_provider_snapshot, ''), provider),
+	calls,
+	failed,
+	input_tokens,
 	output_tokens,
-	` + compatCachedExpr + `,
+	cached_tokens,
 	cache_read_tokens,
 	cache_creation_tokens,
+	long_input_tokens,
+	long_output_tokens,
+	long_cached_tokens,
+	long_cache_read_tokens,
+	long_cache_creation_tokens,
 	total_tokens
-from banded_usage_events ` + where + `
+from facts
 order by timestamp_ms, model`
-}
 
 func (r *repository) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilter, location *time.Location) ([]HeatmapPoint, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, heatmapQuery(where), args...)
+	if location == nil {
+		location = time.UTC
+	}
+	rows, err := r.queryFacts(ctx, filter, "hour", location, heatmapSelect)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	if location == nil {
-		location = time.UTC
-	}
 	type key struct {
 		weekday                int
 		hour                   int
@@ -1318,7 +1397,8 @@ func (r *repository) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilt
 		var contextThresholdTokens int64
 		var apiKeyHash string
 		var provider string
-		var failed int
+		var calls, failed int64
+		var long usage.LongContextTokens
 		var inputTokens int64
 		var outputTokens int64
 		var cachedTokens int64
@@ -1334,12 +1414,18 @@ func (r *repository) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilt
 			&serviceTier,
 			&apiKeyHash,
 			&provider,
+			&calls,
 			&failed,
 			&inputTokens,
 			&outputTokens,
 			&cachedTokens,
 			&cacheReadTokens,
 			&cacheCreationTokens,
+			&long.LongInputTokens,
+			&long.LongOutputTokens,
+			&long.LongCachedTokens,
+			&long.LongCacheReadTokens,
+			&long.LongCacheCreationTokens,
 			&totalTokens,
 		); err != nil {
 			return nil, err
@@ -1374,18 +1460,18 @@ func (r *repository) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilt
 			grouped[mapKey] = point
 			order = append(order, mapKey)
 		}
-		point.Calls += 1
+		point.Calls += calls
 		if failed != 0 {
-			point.FailureCalls += 1
+			point.FailureCalls += calls
 		} else {
-			point.SuccessCalls += 1
+			point.SuccessCalls += calls
 		}
 		point.InputTokens += inputTokens
 		point.OutputTokens += outputTokens
 		point.CachedTokens += cachedTokens
 		point.CacheReadTokens += cacheReadTokens
 		point.CacheCreationTokens += cacheCreationTokens
-		point.AddIfLongContext(inputTokens, outputTokens, cachedTokens, cacheReadTokens, cacheCreationTokens)
+		addLongContext(&point.LongContextTokens, long)
 		point.TotalTokens += totalTokens
 	}
 	if err := rows.Err(); err != nil {
@@ -1399,39 +1485,37 @@ func (r *repository) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilt
 }
 
 func (r *repository) ChannelModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]ChannelModelStat, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
-select
-	coalesce(auth_index, ''),
-	coalesce(max(source), ''),
-	coalesce(max(account_snapshot), ''),
-	coalesce(max(auth_label_snapshot), ''),
-	coalesce(nullif(max(auth_provider_snapshot), ''), max(provider), ''),
-	coalesce(max(auth_account_id_snapshot), ''),
+	rows, err := r.queryFacts(ctx, filter, "", nil, `select
+	auth_index,
+	max(source),
+	max(account_snapshot),
+	max(auth_label_snapshot),
+	coalesce(nullif(max(auth_provider_snapshot), ''), max(provider)),
+	max(auth_account_id_snapshot),
 	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-	count(*),
-	sum(case when failed = 0 then 1 else 0 end),
-	sum(case when failed = 1 then 1 else 0 end),
-		coalesce(sum(`+normalizedInputExpr+`), 0),
+	service_tier,
+	sum(calls),
+	sum(case when failed = 0 then calls else 0 end),
+	sum(case when failed = 1 then calls else 0 end),
+	coalesce(sum(input_tokens), 0),
 	coalesce(sum(output_tokens), 0),
-	coalesce(sum(`+compatCachedExpr+`), 0),
+	coalesce(sum(cached_tokens), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
-	coalesce(sum(`+longInputExpr+`), 0),
-	coalesce(sum(`+longOutputExpr+`), 0),
-	coalesce(sum(`+longCachedExpr+`), 0),
-	coalesce(sum(`+longCacheReadExpr+`), 0),
-	coalesce(sum(`+longCacheCreationExpr+`), 0),
+	coalesce(sum(long_input_tokens), 0),
+	coalesce(sum(long_output_tokens), 0),
+	coalesce(sum(long_cached_tokens), 0),
+	coalesce(sum(long_cache_read_tokens), 0),
+	coalesce(sum(long_cache_creation_tokens), 0),
 	coalesce(sum(total_tokens), 0),
-	avg(nullif(latency_ms, 0)),
-	count(nullif(latency_ms, 0))
-from banded_usage_events `+where+`
-group by auth_index, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
-order by count(*) desc`, args...)
+	sum(latency_sum_ms) * 1.0 / nullif(sum(latency_samples), 0),
+	sum(latency_samples)
+from facts
+group by auth_index, analytics_model_value, billing_model_value, pricing_model_value, context_threshold_tokens_value, service_tier
+order by sum(calls) desc`)
 	if err != nil {
 		return nil, err
 	}
@@ -1477,22 +1561,21 @@ order by count(*) desc`, args...)
 }
 
 func (r *repository) FailureSourcesWithFilter(ctx context.Context, filter AnalyticsFilter) ([]FailureSourceStat, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, `select
-	coalesce(max(source), ''),
-	coalesce(source_hash, ''),
-	coalesce(auth_index, ''),
-	coalesce(max(account_snapshot), ''),
-	coalesce(max(auth_label_snapshot), ''),
-	coalesce(nullif(max(auth_provider_snapshot), ''), max(provider), ''),
-	count(*),
-	sum(case when failed = 1 then 1 else 0 end),
-	max(timestamp_ms),
-	avg(nullif(latency_ms, 0))
-from usage_events `+where+`
+	rows, err := r.queryFacts(ctx, filter, "", nil, `select
+	max(source),
+	source_hash,
+	auth_index,
+	max(account_snapshot),
+	max(auth_label_snapshot),
+	coalesce(nullif(max(auth_provider_snapshot), ''), max(provider)),
+	sum(calls),
+	sum(case when failed = 1 then calls else 0 end),
+	max(last_seen_ms),
+	sum(latency_sum_ms) * 1.0 / nullif(sum(latency_samples), 0)
+from facts
 group by source_hash, auth_index
-having sum(case when failed = 1 then 1 else 0 end) > 0
-order by sum(case when failed = 1 then 1 else 0 end) desc, max(timestamp_ms) desc`, args...)
+having sum(case when failed = 1 then calls else 0 end) > 0
+order by sum(case when failed = 1 then calls else 0 end) desc, max(last_seen_ms) desc`)
 	if err != nil {
 		return nil, err
 	}
@@ -1521,44 +1604,42 @@ order by sum(case when failed = 1 then 1 else 0 end) desc, max(timestamp_ms) des
 }
 
 func (r *repository) AccountModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
-select
-	coalesce(account_snapshot, ''),
-	coalesce(auth_label_snapshot, ''),
-	coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
-	coalesce(max(provider), ''),
-	coalesce(max(auth_provider_snapshot), ''),
-	coalesce(max(auth_account_id_snapshot), ''),
-	coalesce(auth_index, ''),
-	coalesce(max(source), ''),
-	coalesce(source_hash, ''),
+	rows, err := r.queryFacts(ctx, filter, "", nil, `select
+	account_snapshot,
+	auth_label_snapshot,
+	coalesce(nullif(auth_provider_snapshot, ''), provider),
+	max(provider),
+	max(auth_provider_snapshot),
+	max(auth_account_id_snapshot),
+	auth_index,
+	max(source),
+	source_hash,
 	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-	count(*),
-	sum(case when failed = 0 then 1 else 0 end),
-	sum(case when failed = 1 then 1 else 0 end),
-		coalesce(sum(`+normalizedInputExpr+`), 0),
+	service_tier,
+	sum(calls),
+	sum(case when failed = 0 then calls else 0 end),
+	sum(case when failed = 1 then calls else 0 end),
+	coalesce(sum(input_tokens), 0),
 	coalesce(sum(output_tokens), 0),
-	coalesce(sum(`+compatCachedExpr+`), 0),
+	coalesce(sum(cached_tokens), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
-	coalesce(sum(`+longInputExpr+`), 0),
-	coalesce(sum(`+longOutputExpr+`), 0),
-	coalesce(sum(`+longCachedExpr+`), 0),
-	coalesce(sum(`+longCacheReadExpr+`), 0),
-	coalesce(sum(`+longCacheCreationExpr+`), 0),
+	coalesce(sum(long_input_tokens), 0),
+	coalesce(sum(long_output_tokens), 0),
+	coalesce(sum(long_cached_tokens), 0),
+	coalesce(sum(long_cache_read_tokens), 0),
+	coalesce(sum(long_cache_creation_tokens), 0),
 	coalesce(sum(total_tokens), 0),
-	max(timestamp_ms),
-	coalesce(sum(case when latency_ms is not null and latency_ms != 0 then latency_ms else 0 end), 0),
-	avg(nullif(latency_ms, 0)),
-	count(nullif(latency_ms, 0))
-from banded_usage_events `+where+`
-group by account_snapshot, auth_label_snapshot, coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
-order by max(timestamp_ms) desc, count(*) desc`, args...)
+	max(last_seen_ms),
+	coalesce(sum(latency_sum_ms), 0),
+	sum(latency_sum_ms) * 1.0 / nullif(sum(latency_samples), 0),
+	sum(latency_samples)
+from facts
+group by account_snapshot, auth_label_snapshot, coalesce(nullif(auth_provider_snapshot, ''), provider), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model_value, pricing_model_value, context_threshold_tokens_value, service_tier
+order by max(last_seen_ms) desc, sum(calls) desc`)
 	if err != nil {
 		return nil, err
 	}
@@ -1845,49 +1926,45 @@ func accountWindowQueryKeys(window AccountWindowUsageQuery) (string, string) {
 	return accountKey, legacyAccountKey
 }
 
-func credentialModelStatsQuery(where string) string {
-	return pricingBandedUsageEventsCTE + `
-select
+var credentialModelStatsSelect = `select
 	` + credentialIDExpr + ` as credential_id,
-	coalesce(auth_file_snapshot, ''),
-	coalesce(auth_index, ''),
-	coalesce(max(source), ''),
-	coalesce(source_hash, ''),
-	coalesce(max(account_snapshot), ''),
-	coalesce(max(auth_label_snapshot), ''),
-	coalesce(nullif(max(auth_provider_snapshot), ''), max(provider), ''),
-	coalesce(max(auth_account_id_snapshot), ''),
-	coalesce(max(auth_project_id_snapshot), ''),
+	auth_file_snapshot,
+	auth_index,
+	max(source),
+	source_hash,
+	max(account_snapshot),
+	max(auth_label_snapshot),
+	coalesce(nullif(max(auth_provider_snapshot), ''), max(provider)),
+	max(auth_account_id_snapshot),
+	max(auth_project_id_snapshot),
 	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-	count(*),
-	sum(case when failed = 0 then 1 else 0 end),
-	sum(case when failed = 1 then 1 else 0 end),
-		coalesce(sum(` + normalizedInputExpr + `), 0),
+	service_tier,
+	sum(calls),
+	sum(case when failed = 0 then calls else 0 end),
+	sum(case when failed = 1 then calls else 0 end),
+	coalesce(sum(input_tokens), 0),
 	coalesce(sum(output_tokens), 0),
-	coalesce(sum(` + compatCachedExpr + `), 0),
+	coalesce(sum(cached_tokens), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
-	coalesce(sum(` + longInputExpr + `), 0),
-	coalesce(sum(` + longOutputExpr + `), 0),
-	coalesce(sum(` + longCachedExpr + `), 0),
-	coalesce(sum(` + longCacheReadExpr + `), 0),
-	coalesce(sum(` + longCacheCreationExpr + `), 0),
+	coalesce(sum(long_input_tokens), 0),
+	coalesce(sum(long_output_tokens), 0),
+	coalesce(sum(long_cached_tokens), 0),
+	coalesce(sum(long_cache_read_tokens), 0),
+	coalesce(sum(long_cache_creation_tokens), 0),
 	coalesce(sum(total_tokens), 0),
-	max(timestamp_ms),
-	avg(nullif(latency_ms, 0)),
-	count(nullif(latency_ms, 0))
-from banded_usage_events ` + where + `
-	group by credential_id, auth_file_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
-order by max(timestamp_ms) desc, count(*) desc`
-}
+	max(last_seen_ms),
+	sum(latency_sum_ms) * 1.0 / nullif(sum(latency_samples), 0),
+	sum(latency_samples)
+from facts
+group by credential_id, auth_file_snapshot, auth_index, source_hash, analytics_model_value, billing_model_value, pricing_model_value, context_threshold_tokens_value, service_tier
+order by max(last_seen_ms) desc, sum(calls) desc`
 
 func (r *repository) CredentialModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]CredentialModelStat, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, credentialModelStatsQuery(where), args...)
+	rows, err := r.queryFacts(ctx, filter, "", nil, credentialModelStatsSelect)
 	if err != nil {
 		return nil, err
 	}
@@ -1942,6 +2019,13 @@ func (r *repository) CredentialModelStatsWithFilter(ctx context.Context, filter 
 }
 
 func (r *repository) CredentialTimelineWithFilter(ctx context.Context, filter AnalyticsFilter, granularity string, location *time.Location) ([]CredentialTimelinePoint, error) {
+	source, err := r.factSource(ctx, filter, analyticsBucketGranularity(granularity), location)
+	if err != nil {
+		return nil, err
+	}
+	if source.cube {
+		return r.credentialTimelineRawWithFilter(ctx, filter, granularity, location)
+	}
 	coreFromMS, coreToMS := usage.AnalyticsFullUTCHourRange(filter.FromMS, filter.ToMS)
 	if coreFromMS >= coreToMS || !usage.CanMapUTCWholeHours(coreFromMS, coreToMS, granularity, location) {
 		return r.credentialTimelineRawWithFilter(ctx, filter, granularity, location)
@@ -1978,37 +2062,41 @@ func (r *repository) CredentialTimelineWithFilter(ctx context.Context, filter An
 }
 
 func (r *repository) credentialTimelineRawWithFilter(ctx context.Context, filter AnalyticsFilter, granularity string, location *time.Location) ([]CredentialTimelinePoint, error) {
-	where, args := analyticsWhere(filter)
-	query := fmt.Sprintf(pricingBandedUsageEventsCTE+`
-select
+	rows, err := r.queryFacts(ctx, filter, analyticsBucketGranularity(granularity), location, `select
 	timestamp_ms,
 	`+credentialIDExpr+` as credential_id,
-	coalesce(auth_file_snapshot, ''),
-	coalesce(auth_index, ''),
-	coalesce(source, ''),
-	coalesce(source_hash, ''),
-	coalesce(account_snapshot, ''),
-	coalesce(auth_label_snapshot, ''),
-	coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
-	coalesce(auth_account_id_snapshot, ''),
-	coalesce(auth_project_id_snapshot, ''),
-		analytics_model_value as model,
+	auth_file_snapshot,
+	auth_index,
+	source,
+	source_hash,
+	account_snapshot,
+	auth_label_snapshot,
+	coalesce(nullif(auth_provider_snapshot, ''), provider),
+	auth_account_id_snapshot,
+	auth_project_id_snapshot,
+	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-		failed,
-		`+normalizedInputExpr+`,
+	service_tier,
+	calls,
+	failed,
+	input_tokens,
 	output_tokens,
 	reasoning_tokens,
-	`+compatCachedExpr+`,
+	cached_tokens,
 	cache_read_tokens,
 	cache_creation_tokens,
+	long_input_tokens,
+	long_output_tokens,
+	long_cached_tokens,
+	long_cache_read_tokens,
+	long_cache_creation_tokens,
 	total_tokens,
-	latency_ms
-from banded_usage_events %s
-	order by timestamp_ms, credential_id, analytics_model_value`, where)
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	latency_sum_ms,
+	latency_samples
+from facts
+order by first_seen_ms, credential_id, analytics_model_value`)
 	if err != nil {
 		return nil, err
 	}
@@ -2031,8 +2119,8 @@ from banded_usage_events %s
 	for rows.Next() {
 		var timestampMS int64
 		var point CredentialTimelinePoint
-		var failed int
-		var latency sql.NullFloat64
+		var calls, failed, latencySum, latencySamples int64
+		var long usage.LongContextTokens
 		var totalTokens int64
 		if err := rows.Scan(
 			&timestampMS,
@@ -2051,6 +2139,7 @@ from banded_usage_events %s
 			&point.PricingModel,
 			&point.ContextThresholdTokens,
 			&point.ServiceTier,
+			&calls,
 			&failed,
 			&point.InputTokens,
 			&point.OutputTokens,
@@ -2058,8 +2147,14 @@ from banded_usage_events %s
 			&point.CachedTokens,
 			&point.CacheReadTokens,
 			&point.CacheCreationTokens,
+			&long.LongInputTokens,
+			&long.LongOutputTokens,
+			&long.LongCachedTokens,
+			&long.LongCacheReadTokens,
+			&long.LongCacheCreationTokens,
 			&totalTokens,
-			&latency,
+			&latencySum,
+			&latencySamples,
 		); err != nil {
 			return nil, err
 		}
@@ -2102,12 +2197,13 @@ from banded_usage_events %s
 			grouped[mapKey] = entry
 			order = append(order, mapKey)
 		}
-		entry.Calls += 1
+		fillCredentialSnapshots(entry, point)
+		entry.Calls += calls
 		entry.Tokens += totalTokens
 		if failed != 0 {
-			entry.Failure += 1
+			entry.Failure += calls
 		} else {
-			entry.Success += 1
+			entry.Success += calls
 		}
 		entry.InputTokens += point.InputTokens
 		entry.OutputTokens += point.OutputTokens
@@ -2115,11 +2211,9 @@ from banded_usage_events %s
 		entry.CachedTokens += point.CachedTokens
 		entry.CacheReadTokens += point.CacheReadTokens
 		entry.CacheCreationTokens += point.CacheCreationTokens
-		entry.AddIfLongContext(point.InputTokens, point.OutputTokens, point.CachedTokens, point.CacheReadTokens, point.CacheCreationTokens)
-		if latency.Valid && latency.Float64 > 0 {
-			entry.AvgLatencyMS.Float64 += latency.Float64
-			entry.LatencySamples += 1
-		}
+		addLongContext(&entry.LongContextTokens, long)
+		entry.AvgLatencyMS.Float64 += float64(latencySum)
+		entry.LatencySamples += latencySamples
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -2257,6 +2351,22 @@ group by ` + bucketExpr + `, credential_id,
 
 const maxAnalyticsBucketMapHours = 4_000
 
+// analyticsBucketGranularity normalizes to the two supported calendar buckets.
+func analyticsBucketGranularity(granularity string) string {
+	if granularity == "day" {
+		return "day"
+	}
+	return "hour"
+}
+
+func addLongContext(total *usage.LongContextTokens, add usage.LongContextTokens) {
+	total.LongInputTokens += add.LongInputTokens
+	total.LongOutputTokens += add.LongOutputTokens
+	total.LongCachedTokens += add.LongCachedTokens
+	total.LongCacheReadTokens += add.LongCacheReadTokens
+	total.LongCacheCreationTokens += add.LongCacheCreationTokens
+}
+
 func analyticsConstantOffsetMS(fromMS, toMS int64, location *time.Location) (int64, bool) {
 	const hourMS = int64(time.Hour / time.Millisecond)
 	if fromMS >= toMS {
@@ -2292,6 +2402,29 @@ func credentialBucketMapSQL(fromMS, toMS int64, granularity string, location *ti
 		args = append(args, hourBucketMS, usage.AnalyticsBucketMS(hourBucketMS, granularity, location))
 	}
 	return strings.Join(placeholders, ", "), args, true
+}
+
+// fillCredentialSnapshots keeps the first non-empty value of the snapshots
+// that are not part of a credential timeline point's identity.
+func fillCredentialSnapshots(entry *CredentialTimelinePoint, point CredentialTimelinePoint) {
+	if entry.Source == "" {
+		entry.Source = point.Source
+	}
+	if entry.AccountSnapshot == "" {
+		entry.AccountSnapshot = point.AccountSnapshot
+	}
+	if entry.AuthLabelSnapshot == "" {
+		entry.AuthLabelSnapshot = point.AuthLabelSnapshot
+	}
+	if entry.AuthProviderSnapshot == "" {
+		entry.AuthProviderSnapshot = point.AuthProviderSnapshot
+	}
+	if entry.AuthAccountIDSnapshot == "" {
+		entry.AuthAccountIDSnapshot = point.AuthAccountIDSnapshot
+	}
+	if entry.AuthProjectIDSnapshot == "" {
+		entry.AuthProjectIDSnapshot = point.AuthProjectIDSnapshot
+	}
 }
 
 func mergeCredentialTimelineParts(parts [][]CredentialTimelinePoint) []CredentialTimelinePoint {
@@ -2330,24 +2463,7 @@ func mergeCredentialTimelineParts(parts [][]CredentialTimelinePoint) []Credentia
 				order = append(order, mapKey)
 				continue
 			}
-			if entry.Source == "" {
-				entry.Source = point.Source
-			}
-			if entry.AccountSnapshot == "" {
-				entry.AccountSnapshot = point.AccountSnapshot
-			}
-			if entry.AuthLabelSnapshot == "" {
-				entry.AuthLabelSnapshot = point.AuthLabelSnapshot
-			}
-			if entry.AuthProviderSnapshot == "" {
-				entry.AuthProviderSnapshot = point.AuthProviderSnapshot
-			}
-			if entry.AuthAccountIDSnapshot == "" {
-				entry.AuthAccountIDSnapshot = point.AuthAccountIDSnapshot
-			}
-			if entry.AuthProjectIDSnapshot == "" {
-				entry.AuthProjectIDSnapshot = point.AuthProjectIDSnapshot
-			}
+			fillCredentialSnapshots(entry, point)
 			latencySum := entry.AvgLatencyMS.Float64*float64(entry.LatencySamples) + point.AvgLatencyMS.Float64*float64(point.LatencySamples)
 			entry.Calls += point.Calls
 			entry.Tokens += point.Tokens
@@ -2379,42 +2495,40 @@ func mergeCredentialTimelineParts(parts [][]CredentialTimelinePoint) []Credentia
 }
 
 func (r *repository) APIKeyModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
-select
-	coalesce(api_key_hash, ''),
-	coalesce(account_snapshot, ''),
-	coalesce(auth_label_snapshot, ''),
-	coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
-	coalesce(max(auth_account_id_snapshot), ''),
-	coalesce(auth_index, ''),
-	coalesce(max(source), ''),
-	coalesce(source_hash, ''),
+	rows, err := r.queryFacts(ctx, filter, "", nil, `select
+	api_key_hash,
+	account_snapshot,
+	auth_label_snapshot,
+	coalesce(nullif(auth_provider_snapshot, ''), provider),
+	max(auth_account_id_snapshot),
+	auth_index,
+	max(source),
+	source_hash,
 	analytics_model_value as model,
 	billing_model_value as billing_model,
 	pricing_model_value,
 	context_threshold_tokens_value,
-	coalesce(service_tier, '') as service_tier,
-	count(*),
-	sum(case when failed = 0 then 1 else 0 end),
-	sum(case when failed = 1 then 1 else 0 end),
-		coalesce(sum(`+normalizedInputExpr+`), 0),
+	service_tier,
+	sum(calls),
+	sum(case when failed = 0 then calls else 0 end),
+	sum(case when failed = 1 then calls else 0 end),
+	coalesce(sum(input_tokens), 0),
 	coalesce(sum(output_tokens), 0),
-	coalesce(sum(`+compatCachedExpr+`), 0),
+	coalesce(sum(cached_tokens), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
-	coalesce(sum(`+longInputExpr+`), 0),
-	coalesce(sum(`+longOutputExpr+`), 0),
-	coalesce(sum(`+longCachedExpr+`), 0),
-	coalesce(sum(`+longCacheReadExpr+`), 0),
-	coalesce(sum(`+longCacheCreationExpr+`), 0),
+	coalesce(sum(long_input_tokens), 0),
+	coalesce(sum(long_output_tokens), 0),
+	coalesce(sum(long_cached_tokens), 0),
+	coalesce(sum(long_cache_read_tokens), 0),
+	coalesce(sum(long_cache_creation_tokens), 0),
 	coalesce(sum(total_tokens), 0),
-	max(timestamp_ms),
-	avg(nullif(latency_ms, 0)),
-	count(nullif(latency_ms, 0))
-from banded_usage_events `+where+`
-group by api_key_hash, account_snapshot, auth_label_snapshot, coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
-order by max(timestamp_ms) desc, count(*) desc`, args...)
+	max(last_seen_ms),
+	sum(latency_sum_ms) * 1.0 / nullif(sum(latency_samples), 0),
+	sum(latency_samples)
+from facts
+group by api_key_hash, account_snapshot, auth_label_snapshot, coalesce(nullif(auth_provider_snapshot, ''), provider), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model_value, pricing_model_value, context_threshold_tokens_value, service_tier
+order by max(last_seen_ms) desc, sum(calls) desc`)
 	if err != nil {
 		return nil, err
 	}
@@ -2926,8 +3040,7 @@ func (r *repository) ActiveDaysWithFilter(ctx context.Context, filter AnalyticsF
 	if location == nil {
 		location = time.UTC
 	}
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, `select timestamp_ms from usage_events `+where, args...)
+	rows, err := r.queryFacts(ctx, filter, "day", location, `select timestamp_ms from facts`)
 	if err != nil {
 		return 0, err
 	}
@@ -2948,12 +3061,10 @@ func (r *repository) ActiveDaysWithFilter(ctx context.Context, filter AnalyticsF
 }
 
 func (r *repository) ZeroTokenModelsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]string, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, `select distinct `+usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")+` as analytics_model
-from usage_events `+where+`
-and total_tokens = 0
-and failed = 0
-order by analytics_model`, args...)
+	rows, err := r.queryFacts(ctx, filter, "", nil, `select distinct analytics_model_value
+from facts
+where zero_token_calls > 0
+order by analytics_model_value`)
 	if err != nil {
 		return nil, err
 	}

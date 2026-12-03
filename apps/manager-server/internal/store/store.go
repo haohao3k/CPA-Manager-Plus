@@ -572,6 +572,17 @@ func (s *Store) CatchUpUsageMonitoringStats(ctx context.Context, limit int, nowM
 	return s.UsageMonitoring.CatchUpStats(ctx, limit, nowMS)
 }
 
+func (s *Store) CatchUpUsageAnalyticsCube(ctx context.Context, limit int, nowMS int64) (UsageMonitoringCatchUpResult, error) {
+	ready, err := s.UsageCacheAccountingMigrationReady(ctx)
+	if err != nil {
+		return UsageMonitoringCatchUpResult{}, err
+	}
+	if !ready {
+		return UsageMonitoringCatchUpResult{Pending: true}, nil
+	}
+	return s.UsageMonitoring.CatchUpAnalyticsCube(ctx, limit, nowMS)
+}
+
 func (s *Store) CatchUpUsageMonitoringProjection(ctx context.Context, limit int, nowMS int64) (UsageMonitoringCatchUpResult, error) {
 	ready, err := s.UsageCacheAccountingMigrationReady(ctx)
 	if err != nil {
@@ -943,6 +954,18 @@ func (s *Store) HourlyTimelineBetween(ctx context.Context, fromMs, toMs int64) (
 
 func (s *Store) BucketTimelineBetween(ctx context.Context, fromMs, toMs int64, bucketMs int64) ([]TimelinePoint, error) {
 	return s.UsageEvents.BucketTimelineBetween(ctx, fromMs, toMs, bucketMs)
+}
+
+// AnalyticsCubeComplete reports whether the analytics cube answers filter and
+// covers the whole range: unlike the retained rollups, the cube follows raw
+// events, so it is incomplete once raw events in the range were deleted.
+func (s *Store) AnalyticsCubeComplete(ctx context.Context, filter AnalyticsFilter) (bool, error) {
+	serves, err := s.UsageEvents.AnalyticsCubeServes(ctx, filter)
+	if err != nil || !serves {
+		return false, err
+	}
+	coverage, err := s.UsageArchives.RawCoverage(ctx, filter.FromMS, filter.ToMS)
+	return err == nil && coverage.RawDeletedEventCount == 0, err
 }
 
 func (s *Store) AggregateWithFilter(ctx context.Context, filter AnalyticsFilter) (Aggregate, error) {
