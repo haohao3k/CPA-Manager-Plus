@@ -1464,6 +1464,46 @@ func TestQueryDoesNotPromoteExpiredOrIncompleteFixedWindow(t *testing.T) {
 	}
 }
 
+// Monthly allowances span 28 to 31 days, so consecutive cycles differ in length
+// and must still roll over into history.
+func TestMonthlyQuotaRollsOverIntoHistoryForPanelOnlyProviders(t *testing.T) {
+	month := func(m time.Month) int64 { return time.Date(2027, m, 1, 0, 0, 0, 0, time.UTC).UnixMilli() }
+	for _, provider := range []string{"mistral", "cursor", "zai", "opencode"} {
+		t.Run(provider, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, month(time.February)+2000)
+			account := AccountTarget{AuthIndex: "auth-1", AuthProviderSnapshot: provider}
+			write := func(from, to, observedAtMS int64, used float64) {
+				duration := (to - from) / 1000
+				if _, err := service.Write(context.Background(), WriteRequest{Entries: []WriteEntry{{
+					Provider: provider, Account: account, Windows: []WindowInput{{
+						ProviderWindowID: provider + ":monthly", WindowKind: "monthly",
+						WindowMode: "calendar", ModelScopeKind: "all", Source: "api_query",
+						ObservedAtMS: observedAtMS, BoundaryAccuracy: "exact",
+						CycleStartMS: &from, CycleEndMS: &to, DurationSeconds: &duration,
+						UsedPercent: &used,
+					}},
+				}}}); err != nil {
+					t.Fatalf("write snapshot: %v", err)
+				}
+			}
+			write(month(time.January), month(time.February), month(time.February)-1000, 80)
+			write(month(time.February), month(time.March), month(time.February)+1000, 1)
+
+			result, err := service.Query(context.Background(), QueryRequest{Accounts: []QueryAccount{{
+				RowKey: "row-1", Provider: provider, Account: account,
+			}}})
+			if err != nil {
+				t.Fatalf("query snapshot: %v", err)
+			}
+			window := result.Items[0].Windows[0]
+			if window.PreviousCycle == nil || window.PreviousCycle.EndReason != "scheduled" ||
+				window.CurrentCycle == nil || window.CurrentCycle.ActualStartMS != month(time.February) {
+				t.Fatalf("monthly cycle did not roll over: %#v", window)
+			}
+		})
+	}
+}
+
 func TestWriteRejectsReliableFixedWindowWithoutCompleteBoundary(t *testing.T) {
 	service := newQuotaSnapshotTestService(t, 20_000)
 	_, err := service.Write(context.Background(), WriteRequest{Entries: []WriteEntry{{

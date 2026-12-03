@@ -71,6 +71,25 @@ const parseFlexibleResetAt = (
   return { resetAtMs: null, resetAccuracy: 'unknown' };
 };
 
+/** Same day `months` away in UTC, clamped to that month's last day. */
+const shiftUtcMonths = (ms: number, months: number): number => {
+  const date = new Date(ms);
+  const day = date.getUTCDate();
+  date.setUTCMonth(date.getUTCMonth() + months, 1);
+  const lastDay = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)
+  ).getUTCDate();
+  date.setUTCDate(Math.min(day, lastDay));
+  return date.getTime();
+};
+
+// A fixed 30 days would put the next cycle's start inside the previous cycle
+// after a 31-day month, and the server would never roll the cycle over.
+const monthlyCycleSeconds = (resetAtMs: number | null): number =>
+  resetAtMs === null
+    ? 30 * 86400
+    : Math.round((resetAtMs - shiftUtcMonths(resetAtMs, -1)) / 1000);
+
 const parseJsonBody = (rawPayload: unknown): Record<string, unknown> | null => {
   let body = rawPayload;
   if (typeof body === 'string') {
@@ -141,7 +160,8 @@ export function parseMistralQuotaPayload(
       usedPercent: usedPercent ?? (Number.isFinite(initialBudget) ? 0 : null),
       resetAtMs: reset.resetAtMs,
       resetAccuracy: reset.resetAccuracy,
-      limitWindowSeconds: 30 * 86400,
+      limitWindowSeconds: monthlyCycleSeconds(reset.resetAtMs),
+      windowMode: reset.resetAtMs === null ? undefined : 'calendar',
       quotaProgressObservedAtMs: usedPercent !== null || Number.isFinite(initialBudget) ? observedAtMs : null,
       amountLabel,
       usedAmountUsd,
@@ -233,6 +253,7 @@ export function parseZaiQuotaPayload(
       resetAtMs: reset.resetAtMs,
       resetAccuracy: reset.resetAccuracy,
       limitWindowSeconds,
+      windowMode: reset.resetAtMs !== null && limitWindowSeconds !== null ? 'fixed' : undefined,
       quotaProgressObservedAtMs: usedPercent !== null ? observedAtMs : null,
     });
   });
@@ -265,7 +286,8 @@ export function parseOpencodeQuotaPayload(
     rawWin: unknown,
     id: string,
     label: string,
-    limitWindowSeconds: number
+    limitWindowSeconds: number | null,
+    windowMode?: 'fixed' | 'calendar'
   ) => {
     if (!rawWin || typeof rawWin !== 'object' || Array.isArray(rawWin)) return;
     const win = rawWin as Record<string, unknown>;
@@ -282,14 +304,15 @@ export function parseOpencodeQuotaPayload(
       usedPercent,
       resetAtMs: reset.resetAtMs,
       resetAccuracy: reset.resetAccuracy,
-      limitWindowSeconds,
+      limitWindowSeconds: limitWindowSeconds ?? monthlyCycleSeconds(reset.resetAtMs),
+      windowMode: reset.resetAtMs === null ? undefined : windowMode,
       quotaProgressObservedAtMs: usedPercent !== null ? observedAtMs : null,
     });
   };
 
   addUsageWindow(usageObj.rolling, 'rolling-5h', 'Rolling (5h)', 5 * 3600);
-  addUsageWindow(usageObj.weekly, 'weekly', 'Weekly', 7 * 86400);
-  addUsageWindow(usageObj.monthly, 'monthly', 'Monthly', 30 * 86400);
+  addUsageWindow(usageObj.weekly, 'weekly', 'Weekly', 7 * 86400, 'fixed');
+  addUsageWindow(usageObj.monthly, 'monthly', 'Monthly', null, 'calendar');
 
   if (windows.length === 0) return null;
 
@@ -357,15 +380,20 @@ export function parseCursorQuotaPayload(
       : planRoot;
 
   const cycleStart = parseFlexibleResetAt(
-    root?.billingCycleStart ?? planInfoObj?.billingCycleStart
+    root?.billingCycleStart ?? planInfoObj?.billingCycleStart ?? authUsageRoot?.startOfMonth
   );
-  const cycleEnd = parseFlexibleResetAt(
-    root?.billingCycleEnd ?? planInfoObj?.billingCycleEnd ?? authUsageRoot?.startOfMonth
-  );
+  let cycleEnd = parseFlexibleResetAt(root?.billingCycleEnd ?? planInfoObj?.billingCycleEnd);
+  if (cycleEnd.resetAtMs === null && cycleStart.resetAtMs !== null) {
+    cycleEnd = {
+      resetAtMs: shiftUtcMonths(cycleStart.resetAtMs, 1),
+      resetAccuracy: 'estimated',
+    };
+  }
   const limitWindowSeconds =
     cycleStart.resetAtMs && cycleEnd.resetAtMs && cycleEnd.resetAtMs > cycleStart.resetAtMs
       ? Math.round((cycleEnd.resetAtMs - cycleStart.resetAtMs) / 1000)
-      : 30 * 86400;
+      : monthlyCycleSeconds(cycleEnd.resetAtMs);
+  const windowMode = cycleEnd.resetAtMs === null ? undefined : ('fixed' as const);
 
   if (root?.planUsage && typeof root.planUsage === 'object' && !Array.isArray(root.planUsage)) {
     const planUsage = root.planUsage as Record<string, unknown>;
@@ -401,6 +429,7 @@ export function parseCursorQuotaPayload(
         resetAtMs: cycleEnd.resetAtMs,
         resetAccuracy: cycleEnd.resetAccuracy,
         limitWindowSeconds,
+        windowMode,
         quotaProgressObservedAtMs: observedAtMs,
         amountLabel,
         usedAmountUsd,
@@ -451,6 +480,7 @@ export function parseCursorQuotaPayload(
         resetAtMs: cycleEnd.resetAtMs,
         resetAccuracy: cycleEnd.resetAccuracy,
         limitWindowSeconds,
+        windowMode,
         quotaProgressObservedAtMs: usedPercent !== null ? observedAtMs : null,
         amountLabel,
         usedAmountUsd,
@@ -475,6 +505,7 @@ export function parseCursorQuotaPayload(
         resetAtMs: cycleEnd.resetAtMs,
         resetAccuracy: cycleEnd.resetAccuracy,
         limitWindowSeconds,
+        windowMode,
         quotaProgressObservedAtMs: observedAtMs,
         amountLabel: `${used} / ${max} reqs`,
       });
@@ -493,7 +524,8 @@ export function parseCursorQuotaPayload(
     windows,
     observedAtMs,
     plan: typeof rawPlan === 'string' ? rawPlan.trim() || null : null,
-    quotaInventoryObserved: true,
+    // Without the period response the spend windows are unknown, not gone.
+    quotaInventoryObserved: root !== null,
   };
 }
 

@@ -117,7 +117,7 @@ const makeDefinitionCycle = (
 });
 
 const makeSnapshotRow = (
-  provider: 'codex' | 'antigravity' | 'meta' | 'devin' | 'mistral' = 'codex'
+  provider: 'codex' | 'antigravity' | 'meta' | 'devin' | 'gemini' = 'codex'
 ): AccountRow =>
   ({
     selectionKey: `${provider}.json\u0000auth-1`,
@@ -884,12 +884,12 @@ describe('account quota snapshots', () => {
   });
 
   it('writes nothing for a provider the Manager Server does not persist', () => {
-    const row = makeSnapshotRow('mistral');
+    const row = makeSnapshotRow('gemini');
     const entries = buildAccountQuotaSnapshotWriteEntries([row], new Map(), {
       getObservation: () => ({
         source: 'api_query',
         observed_at_ms: 3_000,
-        inventory_scope_key: 'mistral:quota',
+        inventory_scope_key: 'gemini:quota',
         inventory_mode: 'complete',
       }),
     });

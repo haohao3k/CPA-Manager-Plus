@@ -551,6 +551,10 @@ const SNAPSHOT_PROVIDERS = new Set([
   'xai',
   'devin',
   'meta',
+  'mistral',
+  'zai',
+  'opencode',
+  'cursor',
 ]);
 
 export const buildAccountQuotaSnapshotWriteEntries = (
