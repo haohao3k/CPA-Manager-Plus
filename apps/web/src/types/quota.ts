@@ -713,6 +713,8 @@ export interface ExternalProviderQuotaWindow {
   resetAtMs: number | null;
   resetAccuracy: QuotaResetAccuracy;
   limitWindowSeconds: number | null;
+  /** Set for windows that reset as a cycle; anything else is treated as rolling. */
+  windowMode?: 'fixed' | 'calendar';
   quotaProgressObservedAtMs: number | null;
   amountLabel?: string;
   usedAmountUsd?: number | null;

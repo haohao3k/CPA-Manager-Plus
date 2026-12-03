@@ -1004,7 +1004,7 @@ const buildExternalProviderQuotaDisplayWindows = (
       resetAccuracy: hasReset && window.resetAccuracy ? window.resetAccuracy : 'unknown',
       limitWindowSeconds: window.limitWindowSeconds ?? 30 * 24 * 3600,
       amountLabel: window.amountLabel,
-      windowMode: 'rolling',
+      windowMode: window.windowMode ?? 'rolling',
       source: provider,
       modelScope: { kind: 'all', complete: true },
       observedAtMs: quota.observedAtMs ?? quota.fetchedAtMs ?? null,

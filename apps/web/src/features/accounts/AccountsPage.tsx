@@ -1259,6 +1259,14 @@ const getFallbackWindowBarClass = (
   return getWindowRemainingBarClass(remainingPercent);
 };
 
+// Windows of one provider that share a kind would otherwise all read "Monthly".
+const SNAPSHOT_WINDOW_NAMES: Record<string, string> = {
+  'mistral:vibe-code-allowance': 'Vibe Code Allowance',
+  'mistral:api-allowance': 'API Allowance',
+  'cursor:included-usage': 'Included Usage',
+  'cursor:spend-limit': 'Spend Limit',
+};
+
 const resolveAccountQuotaSnapshotLabel = (
   snapshot: AccountQuotaSnapshotWindow,
   provider: string | undefined,
@@ -1275,6 +1283,8 @@ const resolveAccountQuotaSnapshotLabel = (
       return t('meta_quota.weekly');
     }
   }
+  const name = SNAPSHOT_WINDOW_NAMES[snapshot.provider_window_id];
+  if (name) return name;
   const kind = snapshot.window_kind;
   if (kind === 'rolling_24h') {
     return t('accounts.detail_snapshot_window_rolling_24h');
