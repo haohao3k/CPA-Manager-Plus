@@ -21,8 +21,10 @@ func TestTopModelsQueryUsesTimestampIndexBeforePricingMaterialization(t *testing
 	}
 	// Preserve the original timestamp-only planner regression, then verify
 	// coexistence without pinning SQLite to one timestamp-leading index.
-	if _, err := db.Exec(`drop index ` + latencyCoverIndex); err != nil {
-		t.Fatal(err)
+	for _, cover := range []string{latencyCoverIndex, "idx_usage_events_analytics_cover"} {
+		if _, err := db.Exec(`drop index ` + cover); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Run("timestamp_only", func(t *testing.T) {
 		assertTopModelsTimestampPlan(t, db, "idx_usage_events_timestamp")

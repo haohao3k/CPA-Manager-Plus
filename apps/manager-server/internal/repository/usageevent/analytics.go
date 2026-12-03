@@ -1263,9 +1263,8 @@ order by value`, args...)
 	return values, rows.Err()
 }
 
-func (r *repository) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilter, location *time.Location) ([]HeatmapPoint, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
+func heatmapQuery(where string) string {
+	return pricingBandedUsageEventsCTE + `
 select
 	timestamp_ms,
 	analytics_model_value as model,
@@ -1276,14 +1275,19 @@ select
 	coalesce(api_key_hash, ''),
 		coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
 		failed,
-		`+normalizedInputExpr+`,
+		` + normalizedInputExpr + `,
 	output_tokens,
-	`+compatCachedExpr+`,
+	` + compatCachedExpr + `,
 	cache_read_tokens,
 	cache_creation_tokens,
 	total_tokens
-from banded_usage_events `+where+`
-order by timestamp_ms, model`, args...)
+from banded_usage_events ` + where + `
+order by timestamp_ms, model`
+}
+
+func (r *repository) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilter, location *time.Location) ([]HeatmapPoint, error) {
+	where, args := analyticsWhere(filter)
+	rows, err := r.db.QueryContext(ctx, heatmapQuery(where), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1841,11 +1845,10 @@ func accountWindowQueryKeys(window AccountWindowUsageQuery) (string, string) {
 	return accountKey, legacyAccountKey
 }
 
-func (r *repository) CredentialModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]CredentialModelStat, error) {
-	where, args := analyticsWhere(filter)
-	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
+func credentialModelStatsQuery(where string) string {
+	return pricingBandedUsageEventsCTE + `
 select
-	`+credentialIDExpr+` as credential_id,
+	` + credentialIDExpr + ` as credential_id,
 	coalesce(auth_file_snapshot, ''),
 	coalesce(auth_index, ''),
 	coalesce(max(source), ''),
@@ -1863,23 +1866,28 @@ select
 	count(*),
 	sum(case when failed = 0 then 1 else 0 end),
 	sum(case when failed = 1 then 1 else 0 end),
-		coalesce(sum(`+normalizedInputExpr+`), 0),
+		coalesce(sum(` + normalizedInputExpr + `), 0),
 	coalesce(sum(output_tokens), 0),
-	coalesce(sum(`+compatCachedExpr+`), 0),
+	coalesce(sum(` + compatCachedExpr + `), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
-	coalesce(sum(`+longInputExpr+`), 0),
-	coalesce(sum(`+longOutputExpr+`), 0),
-	coalesce(sum(`+longCachedExpr+`), 0),
-	coalesce(sum(`+longCacheReadExpr+`), 0),
-	coalesce(sum(`+longCacheCreationExpr+`), 0),
+	coalesce(sum(` + longInputExpr + `), 0),
+	coalesce(sum(` + longOutputExpr + `), 0),
+	coalesce(sum(` + longCachedExpr + `), 0),
+	coalesce(sum(` + longCacheReadExpr + `), 0),
+	coalesce(sum(` + longCacheCreationExpr + `), 0),
 	coalesce(sum(total_tokens), 0),
 	max(timestamp_ms),
 	avg(nullif(latency_ms, 0)),
 	count(nullif(latency_ms, 0))
-from banded_usage_events `+where+`
+from banded_usage_events ` + where + `
 	group by credential_id, auth_file_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
-order by max(timestamp_ms) desc, count(*) desc`, args...)
+order by max(timestamp_ms) desc, count(*) desc`
+}
+
+func (r *repository) CredentialModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]CredentialModelStat, error) {
+	where, args := analyticsWhere(filter)
+	rows, err := r.db.QueryContext(ctx, credentialModelStatsQuery(where), args...)
 	if err != nil {
 		return nil, err
 	}
