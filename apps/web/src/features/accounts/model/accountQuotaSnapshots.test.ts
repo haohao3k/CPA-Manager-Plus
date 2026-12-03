@@ -117,7 +117,7 @@ const makeDefinitionCycle = (
 });
 
 const makeSnapshotRow = (
-  provider: 'codex' | 'antigravity' | 'meta' | 'devin' = 'codex'
+  provider: 'codex' | 'antigravity' | 'meta' | 'devin' | 'mistral' = 'codex'
 ): AccountRow =>
   ({
     selectionKey: `${provider}.json\u0000auth-1`,
@@ -881,6 +881,20 @@ describe('account quota snapshots', () => {
       remainingPercent: 40,
       quotaProgressObservedAtMs: observedAtMs,
     });
+  });
+
+  it('writes nothing for a provider the Manager Server does not persist', () => {
+    const row = makeSnapshotRow('mistral');
+    const entries = buildAccountQuotaSnapshotWriteEntries([row], new Map(), {
+      getObservation: () => ({
+        source: 'api_query',
+        observed_at_ms: 3_000,
+        inventory_scope_key: 'mistral:quota',
+        inventory_mode: 'complete',
+      }),
+    });
+
+    expect(entries).toEqual([]);
   });
 
   it('does not persist old quota progress under a newer snapshot observation', () => {

@@ -541,6 +541,18 @@ const applySnapshotWindowRelationships = (
   });
 };
 
+// Providers the Manager Server persists snapshots for; it rejects a whole
+// request that names any other one.
+const SNAPSHOT_PROVIDERS = new Set([
+  'codex',
+  'claude',
+  'antigravity',
+  'kimi',
+  'xai',
+  'devin',
+  'meta',
+]);
+
 export const buildAccountQuotaSnapshotWriteEntries = (
   rows: AccountRow[],
   definitionsByRowKey: ReadonlyMap<string, AccountQuotaWindowDefinition[]>,
@@ -560,7 +572,7 @@ export const buildAccountQuotaSnapshotWriteEntries = (
       (definition) => definition.provider !== 'summary'
     );
     const target = targets.get(row.selectionKey);
-    if (!target) return [];
+    if (!target || !SNAPSHOT_PROVIDERS.has(row.provider)) return [];
     const observation = options.getObservation?.(row);
     if (observationProviderConfigured && !isUsableObservation(observation)) return [];
     if (definitions.length === 0 && !observation) return [];
@@ -603,7 +615,7 @@ export const buildAccountQuotaSnapshotQueryAccounts = (
   );
   return rows.flatMap((row) => {
     const target = targets.get(row.selectionKey);
-    if (!target || !['codex', 'claude', 'antigravity', 'kimi', 'xai', 'devin', 'meta'].includes(row.provider)) {
+    if (!target || !SNAPSHOT_PROVIDERS.has(row.provider)) {
       return [];
     }
     return [
